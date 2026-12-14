@@ -1184,6 +1184,324 @@ def test_preset_save_is_atomic():
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# --- v20: short fee, pyramid, trade tabs ---
+
+def _fill(app, entry="", stop="", risk="", shares="", cost=""):
+    for k, v in (("Entry", entry), ("Stop", stop), ("Risk $", risk), ("Shares", shares), ("Cost", cost)):
+        app.vars[k].set(str(v))
+    app._forget_last()
+
+
+def _fresh_app():
+    """Without what an earlier test saved."""
+    import price_calc_III as mod
+    for end in ("", ".bak"):
+        if os.path.exists(mod.CONFIG_FILE + end):
+            os.remove(mod.CONFIG_FILE + end)
+    return _make_app()
+
+
+def _rows(app):
+    return {v[0]: v[2] for v in (app.tree.item(i, "values") for i in app.tree.get_children())}
+
+
+def _take(app, name, entry, stop, risk):
+    _fill(app, entry, stop, risk)
+    app.calculate()
+    app.pyramid()
+    if name is not None:
+        app.name_var.set(name)
+        app._name_given()
+
+
+def test_fee_and_size_against_brute_force():
+    _hr("fee + size: the most shares that fit, checked by counting")
+    import random
+    import price_calc_III as mod
+    assert mod.short_fee(250, 2.0, True) == 6.0 and mod.short_fee(250, 2.0, False) == 5.0
+    assert mod.short_fee(200, 2.0, True) == 4.0 and mod.short_fee(1, 2.0, True) == 2.0 and mod.short_fee(0, 2.0, True) == 0
+    rnd = random.Random(20)
+    for _ in range(4000):
+        budget, rps = rnd.uniform(5, 900), rnd.choice([0.03, 0.1, 0.37, 1.25, 4.0]) * rnd.uniform(0.8, 1.2)
+        fee, up = rnd.choice([0, 0.5, 2, 7.5, 40]), rnd.random() < 0.5
+        fits = lambda n: n * rps + mod.short_fee(n, fee, up) <= budget + 1e-9      # noqa: E731
+        n = mod.most_shares(budget, rps, fee, up)
+        assert n == 0 or fits(n), (budget, rps, fee, up, n)
+        assert not any(fits(n + k) for k in range(1, 402)), (budget, rps, fee, up, n)
+    print("4000 random sizes OK")
+
+
+def test_short_fee_only_on_shorts():
+    _hr("short fee: shorts only, in size, risk, stop and table")
+    root, app = _fresh_app()
+    try:
+        app.fee_var.set("10")
+        app.fee_enabled.set(True)
+        app.direction_var.set("Long")
+        _fill(app, 10, 9, 250)
+        app.calculate()
+        assert app.vars["Shares"].get() == "250" and _rows(app)["STOP"] == "-$250"
+        app.direction_var.set("Short")
+        _fill(app, 10, 11, 250)
+        app.calculate()
+        # 220 shares risk 220 and cost 3 x 10
+        assert app.vars["Shares"].get() == "220" and _rows(app)["STOP"] == "-$250" and _rows(app)["ENTRY"] == "-$30"
+        app.fee_round_up.set(False)         # re-solves: 250 / (1 + 0.10)
+        assert app.vars["Shares"].get() == "227" and _rows(app)["ENTRY"] == "-$23"
+        # shares typed: the stop moves so that the loss stays at Risk $
+        app.fee_round_up.set(True)
+        _fill(app, 10, "", 250, 100)
+        app.calculate()
+        assert app.vars["Stop"].get() == "12.40" and _rows(app)["STOP"] == "-$250"
+        # no risk given: it includes the fee
+        _fill(app, 10, 11, "", 150)
+        app.calculate()
+        assert app.vars["Risk $"].get() == "170.00"
+        app.fee_var.set("abc")
+        app.calculate()
+        assert app._fee(100) == 0
+    finally:
+        root.destroy()
+    print("short fee OK")
+
+
+def test_pyramid_names_and_keeps_a_trade():
+    _hr("pyramid: name, tab, add, undo, clear, close")
+    root, app = _fresh_app()
+    try:
+        app.direction_var.set("Long")
+        _fill(app)
+        app.pyramid()
+        assert len(app.tabs) == 1 and app._pending_take is None, "nothing on screen, nothing to take"
+        _fill(app, 10, 9, 100)
+        app.calculate()
+        app.pyramid()
+        assert app.name_bar.winfo_manager() and len(app.tabs) == 1
+        app._name_cancelled()
+        assert len(app.tabs) == 1 and app.vars["Entry"].get() == "10", "cancel leaves everything as it was"
+        app.pyramid()
+        app.name_var.set("  GOVX   squeeze ")
+        app._name_given()
+        t = app.tabs[1]
+        assert app.active_tab == 1 and t["name"] == "GOVX squeeze" and t["held"].shares == 100
+        assert [app.vars[k].get() for k in ("Entry", "Stop", "Risk $", "Shares")] == ["", "9", "100", ""]
+        assert app.tabs[0]["inputs"]["entry"] == "" and _rows(app)["STOP"] == "-$100"
+        assert str(app._direction_radios[0].state()).count("disabled"), "the side is settled while shares are held"
+
+        # Add at 12 with the stop at 11: the 100 held are +100 there, so 200 may be lost on the new ones.
+        _fill(app, 12, 11, 100)
+        app.calculate()
+        assert app.vars["Shares"].get() == "200" and _rows(app)["STOP"] == "-$100"
+        assert _rows(app)["ENTRY"] == "+$200" and "held +$100, new -$200" in app.held_risk.cget("text")
+        app.count_open_profit.set(False)
+        app.calculate()
+        assert app.vars["Shares"].get() == "100" and _rows(app)["STOP"] == "$0"
+        app.count_open_profit.set(True)
+        app.calculate()
+        app.pyramid()
+        assert len(app.tabs) == 2 and app._held().shares == 300 and abs(app._held().average - 34 / 3) < 1e-9
+        app.pyramid()
+        assert app._held().shares == 300, "a second press has nothing to take"
+        app.undo_last()
+        assert app._held().shares == 100 and app.vars["Entry"].get() == "12" and app.vars["Shares"].get() == "200"
+
+        # A wider stop than the held shares allow
+        _fill(app, 12, 8, 100)
+        app.calculate()
+        assert app.vars["Shares"].get() == "0" and "already risk $200" in app.status_label.cget("text")
+
+        # Clearing takes two presses and keeps the tab
+        app.clear_position()
+        assert app._held() is not None and "again" in app.btn_clear_held.cget("text")
+        app.clear_position()
+        assert app._held() is None and len(app.tabs) == 2 and app.btn_clear_held.cget("text") == "Clear position"
+        app.direction_var.set("Short")
+        _fill(app, 20, 21, 50)
+        app.calculate()
+        app.pyramid()
+        assert len(app.tabs) == 2 and app._held().direction == "Short", "a cleared tab takes the next trade without asking"
+
+        # Same name again gets a number; closing a held tab takes two presses
+        app.select_tab(0)
+        app.direction_var.set("Long")
+        _take(app, "GOVX squeeze", 5, 4, 10)
+        assert [x["name"] for x in app.tabs[1:]] == ["GOVX squeeze", "GOVX squeeze 2"]
+        import tkinter as tk
+        x = tk.Button(root, text="x")
+        app.close_tab(1, x)
+        assert len(app.tabs) == 3
+        app.close_tab(1, x)
+        assert [t["name"] for t in app.tabs[1:]] == ["GOVX squeeze 2"] and app.active_tab == 1 and app._held().shares == 10
+        app.close_tab(1)
+        assert len(app.tabs) == 1 and app.active_tab == 0 and not app.tab_strip.winfo_manager()
+    finally:
+        root.destroy()
+    print("pyramid OK")
+
+
+def test_adds_against_an_independent_count():
+    _hr("pyramid: whole-trade risk, checked by independent arithmetic")
+    import random
+    root, app = _fresh_app()
+    rnd = random.Random(7)
+    checked = 0
+    try:
+        app.stop_mode_var.set("manual")
+        for _ in range(250):
+            side = rnd.choice(["Long", "Short"])
+            sg = 1 if side == "Long" else -1
+            app.direction_var.set(side)
+            es, xs = rnd.choice([0, 0.02]), rnd.choice([0, 0.03])
+            for en, mode, var, v in ((app.slip_entry_enabled, app.slip_entry_mode, app.slip_entry_var, es),
+                                     (app.slip_exit_enabled, app.slip_exit_mode, app.slip_exit_var, xs)):
+                mode.set("dollar")
+                var.set(str(v))
+                en.set(bool(v))
+            fee, up = rnd.choice([0, 3]), rnd.random() < 0.5
+            app.fee_var.set(str(fee))
+            app.fee_round_up.set(up)
+            app.fee_enabled.set(bool(fee))
+            e1 = round(rnd.uniform(5, 40), 2)
+            s1 = round(e1 - sg * rnd.uniform(0.2, 1.5), 2)
+            _take(app, "T", e1, s1, rnd.randint(50, 400))
+            if len(app.tabs) == 1:      # not even one share fitted
+                continue
+            n1, f1 = app._held().shares, app._held().fees
+            e2 = round(e1 + sg * rnd.uniform(0.1, 3), 2)
+            s2 = round(e2 - sg * rnd.uniform(0.2, 2.0), 2)
+            risk = rnd.randint(50, 400)
+            _fill(app, e2, s2, risk)
+            app.calculate()
+            n2 = int(app.vars["Shares"].get() or 0)
+
+            def loss(n):
+                """Cash in against cash out, if everything is closed at s2."""
+                lots = -(-n // 100) if up else n / 100
+                cost = fee * lots if side == "Short" else 0
+                return -(sg * (s2 - e1) - es - xs) * n1 + f1 - (sg * (s2 - e2) - es - xs) * n + cost
+            if n2:
+                checked += 1
+                assert loss(n2) <= risk + 1e-6, (side, n1, n2, loss(n2), risk)
+                assert not any(loss(n2 + k) <= risk - 1e-6 for k in range(1, 130)), (side, n1, n2, risk)
+                shown = float(_rows(app)["STOP"].replace("$", "").replace("+", ""))
+                assert abs(shown + loss(n2)) <= 0.51
+                # Typing the share count instead finds the stop for that risk.
+                _fill(app, e2, "", risk, n2)
+                app.calculate()
+                if app.vars["Stop"].get():
+                    assert abs(float(app.vars["Stop"].get()) - s2) <= (risk - loss(n2)) / (n1 + n2) + 0.0051
+            else:
+                assert loss(1) > risk - 1e-6
+            app.close_tab(1)
+            app.select_tab(0)
+    finally:
+        root.destroy()
+    assert checked > 150, checked
+    print(f"{checked} adds OK")
+
+
+def test_tabs_keep_their_own_fields():
+    _hr("tabs: each keeps its fields; a price being read stays where it belongs")
+    root, app = _fresh_app()
+    try:
+        app.direction_var.set("Long")
+        app.slip_entry_mode.set("dollar")
+        app.slip_entry_var.set("0.05")
+        _take(app, "AAA", 10, 9, 100)
+        app.stop_mode_var.set("pct")
+        app.stop_offset_var.set("5")
+        app.freeze_entry.set(True)
+        app.select_tab(0)
+        assert app.stop_mode_var.get() == "manual" and not app.freeze_entry.get() and app.vars["Stop"].get() == ""
+        app.direction_var.set("Short")
+        _fill(app, 50, 52, 80)
+        app.calculate()
+        app.select_tab(1)
+        assert (app.direction_var.get(), app.stop_mode_var.get(), app.stop_offset_var.get()) == ("Long", "pct", "5")
+        assert app.freeze_entry.get() and app.slip_entry_var.get() == "0.05" and str(app.entry_widgets["Stop"].cget("state")) == "readonly"
+        app.select_tab(0)
+        assert (app.vars["Entry"].get(), app.vars["Shares"].get(), _rows(app)["STOP"]) == ("50", "40", "-$80")
+
+        # While a click is being read nothing moves; then it lands where it was made.
+        assert app._ocr_lock.acquire(blocking=False)
+        try:
+            app.select_tab(1)
+            app.pyramid()
+            app.close_tab(1)
+            assert app.active_tab == 0 and len(app.tabs) == 2 and app._pending_take is None
+        finally:
+            app._ocr_lock.release()
+        # Smart Click fills whichever tab is showing
+        app.select_tab(1)
+        app.freeze_entry.set(False)
+        app.auto_fill_price("12.00")
+        assert app.vars["Entry"].get() == "12.00" and app.vars["Stop"].get() == "11.40" and int(app.vars["Shares"].get()) > 0
+        # The press takes exactly what is on screen
+        app.stop_mode_var.set("manual")
+        _fill(app, 12, 11.37, 100)
+        app.calculate()
+        app.vars["Shares"].set("77")
+        app.calculate()
+        app.pyramid()
+        assert app._held().lots[-1]["shares"] == 77
+    finally:
+        root.destroy()
+    print("tabs OK")
+
+
+def test_trades_survive_a_restart():
+    _hr("trades: kept across sessions, and damage is contained")
+    import price_calc_III as mod
+    root, app = _fresh_app()
+    app.settings["ocr_monitor_rect"] = None
+    app.direction_var.set("Short")
+    app.fee_var.set("4")
+    app.fee_enabled.set(True)
+    app.fee_round_up.set(False)
+    _take(app, "KEEP", 10, 11, 100)
+    _fill(app, 8, 9, 100)
+    app.calculate()
+    held, shares = app._held().as_dict(), app.vars["Shares"].get()
+    app.select_tab(0)
+    app.direction_var.set("Long")
+    _take(app, "EMPTY", 3, 2, 10)
+    app.clear_position()
+    app.clear_position()
+    app.select_tab(1)
+    app.on_close()
+
+    root, app = _make_app()
+    try:
+        assert [t["name"] for t in app.tabs[1:]] == ["KEEP", "EMPTY"] and app.active_tab == 1
+        assert app._held().as_dict() == held and app.vars["Shares"].get() == shares and app.vars["Entry"].get() == "8"
+        assert app.fee_enabled.get() and not app.fee_round_up.get() and app.direction_var.get() == "Short"
+        assert app.tabs[2]["held"] is None, "a cleared trade keeps its tab"
+        app.select_tab(0)
+        assert app.direction_var.get() == "Long" and app.vars["Risk $"].get() == "10"
+    finally:
+        app.on_close()
+    with open(mod.CONFIG_FILE) as f:
+        data = json.load(f)
+    good = data["trades"][0]
+    data["trades"] = [
+        {"name": "", "held": None}, "nonsense", dict(good, name="BADLOTS", held={"direction": "Long", "lots": [{"shares": -5, "price": 1}]}),
+        dict(good, name="BADIN", inputs={"stop_mode": "weird", "entry": 5, "direction": "Up"}), good]
+    data["active_trade"] = "2"
+    with open(mod.CONFIG_FILE, "w") as f:
+        json.dump(data, f)
+    root, app = _make_app()
+    try:
+        assert [t["name"] for t in app.tabs[1:]] == ["BADLOTS", "BADIN", "KEEP"] and app.active_tab == 0
+        assert app.tabs[1]["held"] is None and app.tabs[2]["held"].shares == app.tabs[3]["held"].shares
+        for i in range(4):
+            app.select_tab(i)
+            app.calculate()
+    finally:
+        root.destroy()
+    os.remove(mod.CONFIG_FILE)
+    print("restart OK")
+
+
 def main():
     tmpdir = _redirect_config_to_tmp()
     try:
@@ -1223,6 +1541,12 @@ def main():
         test_risk_zero_shows_status_and_aborts()
         test_slippage_eats_budget_shows_status()
         test_preset_save_is_atomic()
+        test_fee_and_size_against_brute_force()
+        test_short_fee_only_on_shorts()
+        test_pyramid_names_and_keeps_a_trade()
+        test_adds_against_an_independent_count()
+        test_tabs_keep_their_own_fields()
+        test_trades_survive_a_restart()
         print("\nALL SMOKETESTS PASSED")
     finally:
         try:

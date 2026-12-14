@@ -1,4 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+import sys
+
+# A venv on a conda Python: conda keeps the DLLs that _ctypes, ssl, lzma and
+# others need in Library/bin, where PyInstaller doesn't look. Without this the
+# build succeeds and the exe fails. No effect on a python.org base.
+_conda_bin = os.path.join(sys.base_prefix, 'Library', 'bin')
+if os.path.isdir(_conda_bin):
+    os.environ['PATH'] = _conda_bin + os.pathsep + os.environ.get('PATH', '')
 
 
 a = Analysis(

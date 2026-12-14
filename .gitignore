@@ -2,6 +2,7 @@
 
 # Virtual environments
 venv/
+venv_*/
 .venv/
 
 # Python build artifacts

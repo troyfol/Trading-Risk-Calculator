@@ -1,5 +1,6 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, colorchooser
+from tkinter import font as tkfont
 import ctypes
 from ctypes import wintypes
 import json
@@ -10,6 +11,8 @@ import time
 import re
 import sys  # Required for the .exe to find files
 import copy
+import math
+from datetime import datetime
 
 # --- Win32 helpers ---
 # We're already Windows-only (DPI awareness, ImageGrab, Tesseract path) so
@@ -237,7 +240,94 @@ ENTRY_BG = "#333333"
 ENTRY_FG = "#ffffff"
 ACCENT_COLOR = "#4a4a4a"
 HIGHLIGHT = "#007acc"
+HELD_COLOR = "#ffd43b"
 STALE_BG = "#6b5d1f"  # amber/olive tint applied to Stop+Shares after a failed OCR click
+
+# --- Fees and held positions: plain arithmetic, no Tk ---
+
+LOT = 100               # shares the short fee is quoted for
+
+
+def short_fee(shares, per_100, round_up):
+    """Dollars for shorting ``shares`` at ``per_100`` dollars per 100 shares.
+    ``round_up``: every started 100 counts in full."""
+    if shares <= 0 or per_100 <= 0:
+        return 0.0
+    return (math.ceil(shares / LOT) if round_up else shares / LOT) * per_100
+
+
+def most_shares(budget, rps, per_100=0.0, round_up=True):
+    """The most shares whose risk and fee together stay within ``budget``.
+    ``rps``: dollars lost per share at the stop."""
+    if budget <= 0 or rps <= 0:
+        return 0
+    if per_100 <= 0:
+        return int(budget / rps)
+    if not round_up:
+        return int(budget / (rps + per_100 / LOT))
+    full = int(budget / (rps * LOT + per_100))      # lots that fit with their fee
+    left = budget - (full + 1) * per_100            # ... and part of one more
+    return max(full * LOT, int(left / rps) if left > 0 else 0)
+
+
+class Held:
+    """What has been taken so far. A lot keeps the slippage and fee it was
+    taken with, so later changes to those settings don't rewrite it."""
+
+    def __init__(self, direction, lots):
+        self.direction, self.lots = direction, [dict(x) for x in lots]
+
+    @property
+    def sign(self):
+        return 1 if self.direction == "Long" else -1
+
+    @property
+    def shares(self):
+        return sum(x["shares"] for x in self.lots)
+
+    @property
+    def fees(self):
+        return sum(x["fee"] for x in self.lots)
+
+    @property
+    def average(self):
+        """Average fill, slippage included."""
+        return sum(x["shares"] * (x["price"] + self.sign * x["slip"]) for x in self.lots) / self.shares
+
+    @property
+    def break_even(self):
+        return self.average + self.sign * self.fees / self.shares
+
+    def pnl(self, price, exit_slip=0.0):
+        """Profit of everything held if it is closed at ``price``."""
+        return (self.sign * (price - self.average) - exit_slip) * self.shares - self.fees
+
+    def as_dict(self):
+        return {"direction": self.direction, "lots": self.lots}
+
+    @classmethod
+    def load(cls, d):
+        """From a saved config, or None if it doesn't make sense."""
+        try:
+            lots = [{"shares": int(x["shares"]), "price": float(x["price"]), "slip": max(0.0, float(x.get("slip", 0))),
+                     "fee": max(0.0, float(x.get("fee", 0))), "at": str(x.get("at", ""))} for x in d["lots"]]
+            ok = d["direction"] in ("Long", "Short") and lots and all(
+                x["shares"] > 0 and x["price"] > 0 and all(map(math.isfinite, (x["price"], x["slip"], x["fee"])))
+                for x in lots)
+            return cls(d["direction"], lots) if ok else None
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            return None
+
+
+def money(x):
+    """-$1234 / +$56 / $0, to the dollar, as in the table."""
+    n = round(x)
+    return "$0" if n == 0 else f"{'+' if n > 0 else '-'}${abs(n)}"
+
+
+def plain_price(x):
+    return f"{x:.10g}"
+
 
 class TradeSolverApp:
     def __init__(self, root):
@@ -281,6 +371,23 @@ class TradeSolverApp:
         self._slip_exit_pct = ""
         self._slip_exit_dollar = ""
         
+        # --- Short fee state ---
+        self.fee_enabled = tk.BooleanVar(value=False)
+        self.fee_var = tk.StringVar()               # $ per 100 shares
+        self.fee_round_up = tk.BooleanVar(value=True)
+
+        # --- Trade tabs ---
+        # tabs[0] is the calculator itself; the others are named trades. All
+        # share one set of widgets: switching stores the fields of one tab
+        # and shows those of the other, so Smart Click works on any of them.
+        self.tabs = [{"name": None, "held": None, "inputs": None}]
+        self.active_tab = 0
+        self._loading_tab = False
+        self.count_open_profit = tk.BooleanVar(value=True)
+        self._pending_take = None       # (lot, fields) while a name is asked
+        self._armed = None              # pressed once, needs a second press
+        self._calculated = None         # the fields as the last calculation left them
+
         # LOGIC TOGGLE: True = Next Click is Entry; False = Next Click is Stop
         self.entry_turn = True
         self.freeze_entry = tk.BooleanVar(value=False)
@@ -397,6 +504,10 @@ class TradeSolverApp:
             self._slip_exit_pct if self.slip_exit_mode.get() == "pct"
             else self._slip_exit_dollar)
 
+        self.fee_enabled.set(self._saved_fee_enabled)
+        self.fee_var.set(self._saved_fee)
+        self.fee_round_up.set(self._saved_fee_round_up)
+
         # First-launch monitor seeding: if no monitor lock has ever been
         # configured, default it to the monitor the calc currently lives on.
         # Done lazily after Tk is mapped so winfo_* returns valid coords.
@@ -428,8 +539,23 @@ class TradeSolverApp:
 
         # --- GUI LAYOUT ---
         
+        # Tab strip: hidden until there is a trade
+        self.tab_strip = ttk.Frame(root)
+        # Asks for a trade's name. In the window, not a dialog: Smart Click
+        # would take a click on another window for a click on the chart.
+        self.name_bar = ttk.Frame(root)
+        self.name_var = tk.StringVar()
+        self.name_label = ttk.Label(self.name_bar, text="Name this trade")
+        self.name_label.pack(side="left", padx=(0, 5))
+        self.name_entry = ttk.Entry(self.name_bar, textvariable=self.name_var, width=14)
+        self.name_entry.pack(side="left", padx=(0, 5))
+        self.name_entry.bind("<Return>", lambda e: self._name_given())
+        self.name_entry.bind("<Escape>", lambda e: self._name_cancelled())
+        ttk.Button(self.name_bar, text="Save", width=6, command=self._name_given).pack(side="left", padx=2)
+        ttk.Button(self.name_bar, text="Cancel", width=7, command=self._name_cancelled).pack(side="left", padx=2)
+
         # Top Frame: Direction + Smart Click
-        top_frame = ttk.Frame(root)
+        self.top_frame = top_frame = ttk.Frame(root)
         top_frame.pack(fill="x", padx=15, pady=(10, 0))
 
         # Direction Radio Buttons
@@ -437,6 +563,7 @@ class TradeSolverApp:
         r_short = ttk.Radiobutton(top_frame, text="Short", variable=self.direction_var, value="Short", command=self.calculate)
         r_long.pack(side="left", padx=(0, 10))
         r_short.pack(side="left")
+        self._direction_radios = (r_long, r_short)
 
         # Smart Click + LFA + Platform toggle
         if AUTOMATION_AVAILABLE:
@@ -465,8 +592,24 @@ class TradeSolverApp:
             lbl_err = ttk.Label(top_frame, text="(Smart Click Unavailable)", foreground="#888")
             lbl_err.pack(side="right")
 
+        # What is held: only on a trade's tab, while it has a position
+        self.held_frame = ttk.LabelFrame(root, text=" Held ", padding="6")
+        self.held_main = ttk.Label(self.held_frame, text="", foreground=HELD_COLOR, background=BG_COLOR)
+        self.held_main.pack(anchor="w")
+        self.held_lots = ttk.Label(self.held_frame, text="", foreground="#bbbbbb", background=BG_COLOR)
+        self.held_lots.pack(anchor="w")
+        self.held_risk = ttk.Label(self.held_frame, text="", foreground="#bbbbbb", background=BG_COLOR)
+        self.held_risk.pack(anchor="w")
+        held_row = ttk.Frame(self.held_frame)
+        held_row.pack(anchor="w", pady=(4, 0))
+        self.btn_clear_held = ttk.Button(held_row, text="Clear position", command=self.clear_position)
+        self.btn_clear_held.pack(side="left", padx=(0, 5))
+        ttk.Button(held_row, text="Undo last", command=self.undo_last).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(held_row, text="Use open profit", variable=self.count_open_profit,
+                        command=self.calculate).pack(side="left")
+
         # Input Frame
-        input_frame = ttk.LabelFrame(root, text=" Trade Inputs ", padding="10")
+        self.input_frame = input_frame = ttk.LabelFrame(root, text=" Trade Inputs ", padding="10")
         input_frame.pack(fill="x", padx=10, pady=5)
 
         row = 0
@@ -515,7 +658,8 @@ class TradeSolverApp:
         row += 1
 
         # Risk $ row
-        ttk.Label(input_frame, text="Risk $").grid(row=row, column=0, sticky="w", pady=5)
+        self.risk_label = ttk.Label(input_frame, text="Risk $")
+        self.risk_label.grid(row=row, column=0, sticky="w", pady=5)
         risk_widget = ttk.Entry(input_frame, textvariable=self.vars["Risk $"], width=15)
         risk_widget.grid(row=row, column=1, padx=5, pady=5, sticky="w")
         risk_widget.bind('<Return>', self.calculate)
@@ -536,7 +680,7 @@ class TradeSolverApp:
 
         # Slippage Frame — compact two-side row with quick-toggle checkboxes,
         # mode picker (% / $), value entry, and unit suffix
-        slip_frame = ttk.LabelFrame(root, text=" Slippage ", padding="6")
+        slip_frame = ttk.LabelFrame(root, text=" Slippage and short fee ", padding="6")
         slip_frame.pack(fill="x", padx=10, pady=(0, 5))
 
         def _build_slip_side(parent, col_start, label_text, enabled_var,
@@ -566,6 +710,18 @@ class TradeSolverApp:
             self.slip_exit_mode, self.slip_exit_var, "Slip Exit")
         self._slip_widgets = {"entry_unit": entry_unit, "exit_unit": exit_unit}
 
+        # Short fee (locate / borrow), in dollars per 100 shares
+        fee_row = ttk.Frame(slip_frame)
+        fee_row.grid(row=1, column=0, columnspan=10, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(fee_row, text="Short fee  $", variable=self.fee_enabled).pack(side="left", padx=(0, 4))
+        fee_entry = ttk.Entry(fee_row, textvariable=self.fee_var, width=8)
+        fee_entry.pack(side="left", padx=(0, 2))
+        fee_entry.bind('<Return>', self.calculate)
+        fee_entry.bind('<FocusOut>', lambda e: self.calculate())
+        self.entry_widgets["Short Fee"] = fee_entry
+        ttk.Label(fee_row, text="per 100").pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(fee_row, text="Round up to 100s", variable=self.fee_round_up).pack(side="left")
+
         # Buttons
         btn_frame = ttk.Frame(root)
         btn_frame.pack(pady=5)
@@ -575,6 +731,9 @@ class TradeSolverApp:
         
         clear_btn = ttk.Button(btn_frame, text="Clear", command=self.clear_inputs)
         clear_btn.pack(side="left", padx=5)
+
+        self.pyramid_btn = ttk.Button(btn_frame, text="Pyramid", command=self.pyramid)
+        self.pyramid_btn.pack(side="left", padx=5)
 
         sep = ttk.Label(btn_frame, text="|")
         sep.pack(side="left", padx=5)
@@ -601,16 +760,16 @@ class TradeSolverApp:
         self.tree.column("Price", width=80, anchor="center")
         self.tree.column("PnL", width=80, anchor="center")
         
+        # The status line is packed first: a short window then squeezes the
+        # table, not the messages.
+        self.status_label = ttk.Label(root, text="", foreground="#888888", background=BG_COLOR)
+        self.status_label.pack(side="bottom", padx=10, pady=(0, 5))
+        self._status_after_id = None
         self.tree.pack(padx=10, pady=10, fill="both", expand=True)
 
         self.tree.tag_configure('stop', foreground='#ff6b6b')
         self.tree.tag_configure('entry', foreground='#4dabf7')
         self._apply_target_tags()
-
-        # Status bar for user feedback
-        self.status_label = ttk.Label(root, text="", foreground="#888888", background=BG_COLOR)
-        self.status_label.pack(padx=10, pady=(0, 5))
-        self._status_after_id = None
 
         # Listener + clipboard poll are activated lazily by toggle_listener
         if AUTOMATION_AVAILABLE and self.smart_click_enabled.get():
@@ -634,9 +793,18 @@ class TradeSolverApp:
         # Re-solve when slippage is toggled or the offset/slippage values are typed in
         self.slip_entry_enabled.trace_add("write", lambda *a: self.calculate())
         self.slip_exit_enabled.trace_add("write", lambda *a: self.calculate())
+        for var in (self.fee_enabled, self.fee_round_up):
+            var.trace_add("write", lambda *a: self.calculate())
         # First-time UI sync to reflect the loaded mode
         self._refresh_stop_offset_ui()
         self._refresh_slip_unit_labels()
+
+        # Trades of earlier sessions, and the tab that was open
+        self.tabs += self._saved_trades
+        if self._saved_active in range(1, len(self.tabs)):
+            self._show_tab(self._saved_active)
+        else:
+            self._refresh_tab_ui()
 
     # --- AUTOMATION LOGIC ---
     def _start_listener(self):
@@ -1136,6 +1304,8 @@ class TradeSolverApp:
         """Stop-mode changed: stash old mode's value, load new mode's value,
         toggle the visibility of the offset row, and toggle Stop's read-only
         state. Trigger a re-solve so the table follows the new mode."""
+        if self._loading_tab:
+            return
         # Determine previous mode: read what the displayed value HAS to be
         # right now is for the new mode. The trick: we use a class-level
         # _prev_stop_mode to know which slot to stash to.
@@ -1160,6 +1330,8 @@ class TradeSolverApp:
 
     def _on_slip_mode_change(self, side):
         """Slippage mode changed for one side: stash + load like stop mode."""
+        if self._loading_tab:
+            return
         if side == "entry":
             prev = getattr(self, "_prev_slip_entry_mode", self.slip_entry_mode.get())
             new = self.slip_entry_mode.get()
@@ -1457,14 +1629,7 @@ class TradeSolverApp:
         """Push current settings into the live app."""
         self._apply_target_tags()
         # Re-render the table if data is present
-        try:
-            v_entry = self.vars["Entry"].get()
-            v_stop = self.vars["Stop"].get()
-            v_shares = self.vars["Shares"].get()
-            if v_entry and v_stop and v_shares:
-                self.update_table(float(v_entry), float(v_stop), float(v_shares))
-        except (ValueError, TypeError):
-            pass
+        self._redraw_table()
 
     def open_settings(self):
         """Open a modal settings window."""
@@ -1754,6 +1919,7 @@ class TradeSolverApp:
         if 8 <= new_size <= 24:
             self.font_size = new_size
             self.apply_font_sizing()
+            self._refresh_tab_ui()
 
     def _show_status(self, msg, duration_ms=3000):
         """Display a transient message in the status bar."""
@@ -1763,6 +1929,8 @@ class TradeSolverApp:
         self._status_after_id = self.root.after(duration_ms, lambda: self.status_label.config(text=""))
 
     def calculate(self, event=None, auto_infer_direction=False):
+        if self._loading_tab:
+            return
         try:
             v_entry = self.vars["Entry"].get()
             v_stop = self.vars["Stop"].get()
@@ -1847,6 +2015,27 @@ class TradeSolverApp:
                 r = self._effective_risk_per_share(entry, stop)
                 return r if r > 0 else None
 
+            held = self._held()
+
+            def held_loss():
+                """What the shares already held lose at this stop. Less than
+                zero: they are in profit there, which leaves more room."""
+                if held is None or stop is None:
+                    return 0.0
+                loss = -held.pnl(stop, self._slippage_per_share("exit", stop))
+                return loss if self.count_open_profit.get() else max(0.0, loss)
+
+            def set_risk(n, rps_val):
+                """Risk $ for the whole trade with ``n`` new shares. If the
+                stop locks in a profit nothing is at risk, and the field
+                keeps what it had."""
+                total = rps_val * n + self._fee(n) + held_loss()
+                if total <= 0:
+                    self._show_status(f"This stop locks in {money(-total)}: Risk $ left as it was")
+                    return None
+                self.vars["Risk $"].set(f"{total:.2f}")
+                return total
+
             def shares_from_risk_rps(risk_val, rps_val):
                 """``int(risk / rps)`` with a UX guard.
 
@@ -1858,16 +2047,23 @@ class TradeSolverApp:
                 """
                 if rps_val is None or rps_val <= 0:
                     return 0
-                raw = risk_val / rps_val
+                risk_val -= held_loss()
+                if held is not None and risk_val <= 0:
+                    self._show_status(
+                        f"The shares held already risk {money(held_loss())[1:]} at this stop: "
+                        "tighten it or raise Risk $", 5000)
+                    return 0
+                raw = (risk_val - self._fee(1)) / rps_val
                 if raw < 1:
                     self._show_status(
                         "Risk budget can't cover one share — "
                         "raise Risk $, tighten Stop, or reduce slippage"
                     )
                     return 0
-                return int(raw)
+                return most_shares(risk_val, rps_val, self._fee_per_100(),
+                                   self.fee_round_up.get())
 
-            def solve_stop_from_risk_shares(target_rps):
+            def solve_stop_from_risk_shares(target_rps, target_n):
                 """Given target eff-rps (Risk / Shares), back-solve Stop using
                 slippage at *entry* as a first-order approximation for slip_x
                 (exact pct-of-stop solution requires iteration; the difference
@@ -1875,6 +2071,18 @@ class TradeSolverApp:
                 slip_e = self._slippage_per_share("entry", entry)
                 slip_x_approx = self._slippage_per_share("exit", entry)
                 ideal_rps = target_rps - slip_e - slip_x_approx
+                if held is not None:
+                    # One stop for everything: the held and the new shares
+                    # together lose Risk $ there.
+                    sign, n, n0 = held.sign, target_n, held.shares
+                    budget = target_rps * n - held.fees
+                    both = ((n * (entry + sign * slip_e) + n0 * held.average - sign * budget) / (n + n0)
+                            + sign * slip_x_approx)
+                    if self.count_open_profit.get() or held.pnl(both, slip_x_approx) < 0:
+                        if sign * (entry - both) > 0:
+                            return both
+                        self._show_status("No stop on the right side of Entry gives that risk")
+                        return None
                 if ideal_rps <= 0:
                     return None
                 return entry - ideal_rps if mode == "Long" else entry + ideal_rps
@@ -1902,12 +2110,12 @@ class TradeSolverApp:
                                             f"({new_shares} sh × {entry:.2f})")
                                     shares = new_shares
                                     self.vars["Shares"].set(str(new_shares))
-                                    self.vars["Risk $"].set(f"{rps * new_shares:.2f}")
+                                    set_risk(new_shares, rps)
                         elif shares_changed:
-                            self.vars["Risk $"].set(f"{rps * shares:.2f}")
+                            set_risk(shares, rps)
                         else:
                             # Risk edited (or anything else) → derive Shares
-                            new_shares = int(risk / rps)
+                            new_shares = shares_from_risk_rps(risk, rps)
                             shares = new_shares
                             self.vars["Shares"].set(str(new_shares))
                 else:
@@ -1924,16 +2132,16 @@ class TradeSolverApp:
                                         f"({new_shares} sh × {entry:.2f})")
                                 shares = new_shares
                                 self.vars["Shares"].set(str(new_shares))
-                                target_rps = risk / new_shares
-                                new_stop = solve_stop_from_risk_shares(target_rps)
+                                target_rps = (risk - self._fee(new_shares)) / new_shares
+                                new_stop = solve_stop_from_risk_shares(target_rps, new_shares)
                                 if new_stop is not None:
                                     stop = new_stop
                                     self.vars["Stop"].set(f"{stop:.2f}")
                     elif shares_changed and not stop_changed:
                         # Shares edited → derive Stop
                         if shares > 0:
-                            target_rps = risk / shares
-                            new_stop = solve_stop_from_risk_shares(target_rps)
+                            target_rps = (risk - self._fee(shares)) / shares
+                            new_stop = solve_stop_from_risk_shares(target_rps, shares)
                             if new_stop is not None:
                                 stop = new_stop
                                 self.vars["Stop"].set(f"{stop:.2f}")
@@ -1961,15 +2169,14 @@ class TradeSolverApp:
                 # Scenario B: Entry + Stop + Shares → Risk
                 elif entry and stop and shares and not risk:
                     if rps is not None:
-                        risk = rps * shares
-                        self.vars["Risk $"].set(f"{risk:.2f}")
+                        risk = set_risk(shares, rps)
 
                 # Scenario C: Entry + Shares + Risk → Stop (manual mode only;
                 # in offset mode Stop is derived from offset above).
                 elif stop_mode == "manual" and entry and shares and risk and not stop:
                     if shares > 0:
-                        target_rps = risk / shares
-                        new_stop = solve_stop_from_risk_shares(target_rps)
+                        target_rps = (risk - self._fee(shares)) / shares
+                        new_stop = solve_stop_from_risk_shares(target_rps, shares)
                         if new_stop is not None:
                             stop = new_stop
                             self.vars["Stop"].set(f"{stop:.2f}")
@@ -1995,6 +2202,8 @@ class TradeSolverApp:
                     self.update_table(f_entry, f_stop, f_shares)
                 except ValueError:
                     pass
+            elif held is not None:
+                self._show_held_table()
 
             # Store last values for change detection on next calculate. Each
             # field is captured independently so a single bad value doesn't
@@ -2007,6 +2216,7 @@ class TradeSolverApp:
                     setattr(self, attr, float(raw) if raw else None)
                 except ValueError:
                     setattr(self, attr, None)
+            self._calculated = self._field_values()
 
         except ValueError:
             self._show_status("Invalid input -- enter numeric values")
@@ -2023,6 +2233,7 @@ class TradeSolverApp:
         long_dir = (direction == 1)
 
         slip_on = self.slip_entry_enabled.get() or self.slip_exit_enabled.get()
+        held, fee = self._held(), self._fee(shares)
         # Effective entry fill price (worse than displayed when slippage on)
         slip_e = self._slippage_per_share("entry", entry)
         eff_entry = entry + slip_e if long_dir else entry - slip_e
@@ -2030,7 +2241,8 @@ class TradeSolverApp:
         # Toggle the (net) suffix on the PnL column header so the user knows
         # the numbers are slippage-adjusted.
         try:
-            self.tree.heading("PnL", text="P/L ($) (net)" if slip_on else "P/L ($)")
+            self.tree.heading("PnL", text="Total P/L ($)" if held else
+                              "P/L ($) (net)" if slip_on or fee else "P/L ($)")
         except tk.TclError:
             pass
 
@@ -2054,7 +2266,13 @@ class TradeSolverApp:
                 pnl_per_share = (price - slip_x) - eff_entry
             else:
                 pnl_per_share = eff_entry - (price + slip_x)
-            pnl = pnl_per_share * shares
+            pnl = pnl_per_share * shares - fee
+            if held:
+                before = held.pnl(price, slip_x)
+                if lv["tag"] == "stop":
+                    self.held_risk.config(text=f"At {price:.2f}: held {money(before)}, new {money(pnl)}, "
+                                               f"together {money(before + pnl)}")
+                pnl += before
 
             rounded = round(pnl)
             if rounded == 0:
@@ -2070,6 +2288,338 @@ class TradeSolverApp:
         # Table rendered successfully → fields are fresh-good, drop yellow tint
         self._clear_stale()
 
+    # --- SHORT FEE ---
+    def _fee_per_100(self):
+        """Dollars per 100 shares, or 0 when it doesn't apply: only shorts pay it."""
+        if not self.fee_enabled.get() or self.direction_var.get() != "Short":
+            return 0.0
+        try:
+            v = float(self.fee_var.get().strip())
+        except ValueError:
+            return 0.0
+        return v if v > 0 and math.isfinite(v) else 0.0
+
+    def _fee(self, shares):
+        return short_fee(shares, self._fee_per_100(), self.fee_round_up.get())
+
+    # --- HELD POSITIONS AND TRADE TABS ---
+    def _held(self):
+        return self.tabs[self.active_tab]["held"]
+
+    def _field_values(self):
+        return tuple(v.get() for v in self.vars.values())
+
+    def _num(self, key):
+        try:
+            v = float(self.vars[key].get())
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+
+    def _reading_price(self):
+        """A Smart Click is being read: its answer belongs to the tab it was
+        made on, so nothing moves until it is there."""
+        if self._ocr_lock.locked():
+            self._show_status("Still reading a price. Try again in a moment")
+            return True
+        return False
+
+    def pyramid(self):
+        """The shares on screen were just taken. On a trade's tab they join
+        its position; on the calculator a name is asked and a tab is made."""
+        if self._reading_price():
+            return
+        # Only if something was typed since: another pass could turn a share
+        # count the user is looking at into a slightly different one.
+        if self._field_values() != self._calculated:
+            self.calculate()
+        entry, shares = self._num("Entry"), self._num("Shares")
+        if not entry or entry <= 0 or not shares or int(shares) < 1:
+            self._show_status("Nothing to take yet: fill in Entry, Stop and Risk $ first")
+            return
+        shares = int(shares)
+        lot = {"shares": shares, "price": entry, "slip": self._slippage_per_share("entry", entry),
+               "fee": self._fee(shares), "at": datetime.now().isoformat(timespec="seconds")}
+        if self.active_tab:
+            self._take(lot)
+            return
+        self._store_tab()
+        self._pending_take = (lot, dict(self.tabs[0]["inputs"]))
+        self.name_label.config(text=f"Name this trade ({shares:,} @ {plain_price(entry)})")
+        self.name_var.set("")
+        self.name_bar.pack(fill="x", padx=15, pady=(8, 0), before=self.top_frame)
+        self._fit_height()
+        self.name_entry.focus_set()
+
+    def _name_cancelled(self):
+        if self._pending_take is not None:
+            self._pending_take = None
+            self._show_status("Nothing was saved")
+        self.name_bar.pack_forget()
+
+    def _name_given(self):
+        if self._pending_take is None or self._reading_price():
+            return
+        lot, inputs = self._pending_take
+        self._pending_take = None
+        self.name_bar.pack_forget()
+        name = re.sub(r"\s+", " ", self.name_var.get()).strip()[:24] or f"Trade {len(self.tabs)}"
+        taken, base, n = {t["name"] for t in self.tabs}, name, 2
+        while name in taken:
+            name, n = f"{base} {n}", n + 1
+        # The trade goes on with the calculator's settings and stop. The
+        # calculator is cleared, unless it already holds the next idea.
+        self._store_tab()
+        if all(self.tabs[0]["inputs"][k] == inputs[k] for k in ("entry", "stop", "shares")):
+            self.clear_inputs()
+            self._store_tab()
+        self.tabs.append({"name": name, "held": None, "inputs": inputs})
+        self._show_tab(len(self.tabs) - 1, store=False)
+        self._take(lot)
+
+    def _take(self, lot):
+        tab = self.tabs[self.active_tab]
+        if tab["held"] is None:
+            tab["held"] = Held(self.direction_var.get(), [lot])
+        else:
+            tab["held"].lots.append(lot)
+        # Ready for the next add: the stop stays, it protects what is held.
+        for k in ("Entry", "Shares", "Cost"):
+            self.vars[k].set("")
+        self._forget_last()
+        self.entry_turn = True
+        self._refresh_tab_ui()
+        self._show_held_table()
+        self._save_config_now()
+        self._show_status(f"Saved: {lot['shares']:,} @ {plain_price(lot['price'])}")
+
+    def _forget_last(self):
+        self._last_stop = self._last_shares = self._last_cost = None
+
+    def undo_last(self):
+        """For a press too many: takes the newest entry out again and puts its
+        price back into the fields."""
+        tab = self.tabs[self.active_tab]
+        if tab["held"] is None or self._reading_price():
+            return
+        lot = tab["held"].lots.pop()
+        if not tab["held"].lots:
+            tab["held"] = None
+        self.vars["Shares"].set("")
+        self.vars["Cost"].set("")
+        self.vars["Entry"].set(plain_price(lot["price"]))
+        self._forget_last()
+        self._refresh_tab_ui()
+        self.calculate()
+        self._save_config_now()
+        self._show_status(f"Taken out again: {lot['shares']:,} @ {plain_price(lot['price'])}")
+
+    def _second_press(self, what, button, text):
+        """True on the second press within three seconds. The first one only
+        changes the button's text; a dialog could be taken for a chart click."""
+        if self._armed and self._armed[0] == what:
+            self._disarm()
+            return True
+        self._disarm()
+        old = button.cget("text")
+        button.config(text=text)
+
+        def back():
+            self._armed = None
+            try:
+                button.config(text=old)
+            except tk.TclError:
+                pass                # the tab strip was drawn anew
+        self._armed = (what, self.root.after(3000, back), back)
+        return False
+
+    def _disarm(self):
+        if self._armed:
+            _what, job, back = self._armed
+            self.root.after_cancel(job)
+            back()
+
+    def clear_position(self):
+        """Forgets what is held. The tab stays, for the next trade in it."""
+        tab = self.tabs[self.active_tab]
+        if (tab["held"] is None or self._reading_price()
+                or not self._second_press("clear", self.btn_clear_held, "Press again to clear")):
+            return
+        tab["held"] = None
+        self.clear_inputs()
+        self._refresh_tab_ui()
+        self._save_config_now()
+        self._show_status("Position cleared")
+
+    def close_tab(self, index, button=None):
+        if not 0 < index < len(self.tabs) or self._reading_price():
+            return
+        if self.tabs[index]["held"] is not None and button is not None and not self._second_press(
+                ("close", index), button, "still held, close?"):
+            return
+        self._disarm()
+        showing = self.active_tab
+        if showing == index:
+            self._show_tab(0, store=False)
+        del self.tabs[index]
+        if showing > index:
+            self.active_tab = showing - 1
+        self._refresh_tab_ui()
+        self._save_config_now()
+
+    # What belongs to a tab: name in the saved file -> variable, or attribute
+    def _tab_vars(self):
+        return {"direction": self.direction_var, "entry": self.vars["Entry"], "stop": self.vars["Stop"],
+                "risk": self.vars["Risk $"], "shares": self.vars["Shares"], "cost": self.vars["Cost"],
+                "stop_mode": self.stop_mode_var, "stop_offset": self.stop_offset_var,
+                "slip_entry_enabled": self.slip_entry_enabled, "slip_exit_enabled": self.slip_exit_enabled,
+                "slip_entry_mode": self.slip_entry_mode, "slip_exit_mode": self.slip_exit_mode,
+                "slip_entry": self.slip_entry_var, "slip_exit": self.slip_exit_var,
+                "fee_enabled": self.fee_enabled, "fee_per_100": self.fee_var, "fee_round_up": self.fee_round_up,
+                "freeze_entry": self.freeze_entry, "freeze_stop": self.freeze_stop,
+                "count_open_profit": self.count_open_profit}
+
+    _TAB_ATTRS = ("_stop_offset_pct", "_stop_offset_dollar", "_slip_entry_pct", "_slip_entry_dollar",
+                  "_slip_exit_pct", "_slip_exit_dollar", "entry_turn", "_last_stop", "_last_shares", "_last_cost")
+
+    def _store_tab(self):
+        self._stash_current_stop_offset()
+        self._stash_current_slip_value("entry")
+        self._stash_current_slip_value("exit")
+        got = {k: var.get() for k, var in self._tab_vars().items()}
+        for k, field in (("entry", "Entry"), ("stop", "Stop")):
+            if got[k] == "...":             # a price is being read
+                got[k] = self._pre_click_values.get(field, "")
+        got.update({k: getattr(self, k) for k in self._TAB_ATTRS})
+        self.tabs[self.active_tab]["inputs"] = got
+
+    def select_tab(self, index):
+        if index == self.active_tab or not 0 <= index < len(self.tabs) or self._reading_price():
+            return
+        self._show_tab(index)
+        self._save_config_now()
+
+    def _show_tab(self, index, store=True):
+        if store:
+            self._store_tab()
+        self._disarm()
+        self._pending_take = None
+        self.name_bar.pack_forget()
+        self.active_tab = index
+        inputs = self.tabs[index]["inputs"] or {}
+        self._loading_tab = True
+        try:
+            for k, var in self._tab_vars().items():
+                if k in inputs:
+                    var.set(inputs[k])
+            for k in self._TAB_ATTRS:
+                if k in inputs:
+                    setattr(self, k, inputs[k])
+        finally:
+            self._loading_tab = False
+        self._prev_stop_mode = self.stop_mode_var.get()
+        self._prev_slip_entry_mode = self.slip_entry_mode.get()
+        self._prev_slip_exit_mode = self.slip_exit_mode.get()
+        self._pre_click_values.clear()
+        self._calculated = self._field_values()
+        self._refresh_stop_offset_ui()
+        self._refresh_slip_unit_labels()
+        self._clear_stale()
+        self._refresh_tab_ui()
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        self._redraw_table()
+
+    def _redraw_table(self):
+        entry, stop, shares = self._num("Entry"), self._num("Stop"), self._num("Shares")
+        if entry and stop and shares:
+            self.update_table(entry, stop, shares)
+        elif self._held() is not None:
+            self._show_held_table()
+
+    def _show_held_table(self):
+        """The position by itself: at its stop, at its average, at targets."""
+        held, stop = self._held(), self._num("Stop")
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        self.tree.heading("PnL", text="Total P/L ($)")
+        self.held_risk.config(text="")
+        avg = held.average
+        rows = [("AVERAGE", avg, "entry")]
+        if stop:
+            rows.insert(0, ("STOP", stop, "stop"))
+            at_stop = held.pnl(stop, self._slippage_per_share("exit", stop))
+            self.held_risk.config(text=f"At {stop:.2f}: {money(at_stop)}")
+            distance = held.sign * (avg - stop)
+            if distance > 0:        # a stop beyond the average has no R to count in
+                rows += [(f"Target {t['r_multiple']:g}R", avg + held.sign * distance * t["r_multiple"], f"target_{n}")
+                         for n, t in enumerate(self.settings["targets"])]
+        for label, price, tag in rows:
+            pnl = held.pnl(price, self._slippage_per_share("exit", price))
+            self.tree.insert("", "end", values=(label, f"{price:.2f}", money(pnl)), tags=(tag,))
+
+    def _refresh_tab_ui(self):
+        """The tab strip, the panel of what is held, and what depends on it."""
+        held = self._held()
+        self._draw_tabs()
+        if held is not None:
+            avg = f"{held.average:.2f}" if held.average >= 1 else f"{held.average:.4f}"
+            about = [f"{held.shares:,} {held.direction.lower()} @ {avg}", f"cost ${held.average * held.shares:,.0f}"]
+            if held.fees:
+                about += [f"fees ${held.fees:,.2f}", f"break-even {held.break_even:.2f}"]
+            self.held_main.config(text="  ·  ".join(about))
+            earlier = len(held.lots) - 4
+            self.held_lots.config(text=(f"{earlier} earlier, " if earlier > 0 else "") + ", ".join(
+                f"{x['shares']:,} @ {plain_price(x['price'])}" for x in held.lots[-4:]))
+            self.held_frame.config(text=f" {self.tabs[self.active_tab]['name']} ")
+            self.held_frame.pack(fill="x", padx=10, pady=(6, 0), before=self.input_frame)
+        else:
+            self.held_frame.pack_forget()
+            self.held_risk.config(text="")
+        # Risk $ covers the whole trade, not only the new shares.
+        self.risk_label.config(text="Risk $ total" if held is not None else "Risk $")
+        for radio in self._direction_radios:
+            radio.state(["disabled"] if held is not None else ["!disabled"])
+        self._fit_height()
+
+    def _draw_tabs(self):
+        for w in self.tab_strip.winfo_children():
+            w.destroy()
+        if len(self.tabs) < 2:
+            self.tab_strip.pack_forget()
+            return
+        self.tab_strip.pack(fill="x", padx=10, pady=(6, 0), before=self.top_frame)
+        font = tkfont.Font(family="Segoe UI", size=self.font_size)
+        room, line, used = max(300, self.root.winfo_width() - 30), None, 0
+        for i, tab in enumerate(self.tabs):
+            # A dot marks a tab that holds something.
+            text = f"{'● ' if tab['held'] else ''}{tab['name']}" if i else "Calculator"
+            need = font.measure(text) + (font.measure("×") + 14 if i else 0) + 26
+            if line is None or used + need > room:
+                line, used = ttk.Frame(self.tab_strip), 0
+                line.pack(fill="x", pady=(0, 3))
+            used += need
+            back = HIGHLIGHT if i == self.active_tab else ACCENT_COLOR
+            look = {"bg": back, "fg": FG_COLOR, "activebackground": HIGHLIGHT, "activeforeground": FG_COLOR,
+                    "relief": "flat", "borderwidth": 0, "pady": 2, "font": ("Segoe UI", self.font_size)}
+            cell = tk.Frame(line, bg=back)
+            cell.pack(side="left", padx=(0, 4))
+            tk.Button(cell, text=text, padx=8, command=lambda i=i: self.select_tab(i), **look).pack(side="left")
+            if i:
+                x = tk.Button(cell, text="×", padx=4, **look)
+                x.config(command=lambda i=i, x=x: self.close_tab(i, x))
+                x.pack(side="left")
+
+    def _fit_height(self):
+        """Grow the window if new parts don't fit; never shrink it."""
+        try:
+            self.root.update_idletasks()
+            need, have = self.root.winfo_reqheight(), self.root.winfo_height()
+            if have > 1 and need > have:
+                self.root.geometry(f"{self.root.winfo_width()}x{min(need, self.root.winfo_screenheight() - 80)}")
+        except tk.TclError:
+            pass
+
     def clear_inputs(self):
         """Clears trade-specific inputs. Risk $ is intentionally preserved (persistent preference)."""
         self.vars["Entry"].set("")
@@ -2084,6 +2634,9 @@ class TradeSolverApp:
         self._clear_stale()
         for i in self.tree.get_children():
             self.tree.delete(i)
+        self._calculated = self._field_values()
+        if self._held() is not None:
+            self._show_held_table()
 
     def load_config(self):
         self.font_size = 10
@@ -2107,6 +2660,8 @@ class TradeSolverApp:
         self._saved_slip_entry_dollar = ""
         self._saved_slip_exit_pct = ""
         self._saved_slip_exit_dollar = ""
+        self._saved_fee_enabled, self._saved_fee, self._saved_fee_round_up = False, "", True
+        self._saved_trades, self._saved_active = [], 0
         if os.path.exists(CONFIG_FILE):
             try:
                 with open(CONFIG_FILE, "r") as f:
@@ -2130,6 +2685,11 @@ class TradeSolverApp:
                     self._saved_slip_entry_dollar = str(data.get("slip_entry_dollar", ""))
                     self._saved_slip_exit_pct = str(data.get("slip_exit_pct", ""))
                     self._saved_slip_exit_dollar = str(data.get("slip_exit_dollar", ""))
+                    self._saved_fee_enabled = bool(data.get("fee_enabled", False))
+                    self._saved_fee = str(data.get("fee_per_100", ""))
+                    self._saved_fee_round_up = bool(data.get("fee_round_up", True))
+                    self._saved_trades = self._load_trades(data.get("trades"))
+                    self._saved_active = data.get("active_trade", 0)
                     # Merge saved settings over defaults (deep, forward-compatible)
                     self.settings = _deep_merge_defaults(
                         self._DEFAULT_SETTINGS, data.get("settings", {}))
@@ -2146,6 +2706,35 @@ class TradeSolverApp:
         self.root.geometry(geometry)
         self.vars["Risk $"].set(saved_risk)
 
+    def _load_trades(self, saved):
+        """Trade tabs from the config. A damaged one is skipped, the rest kept."""
+        kinds = {k: type(var.get()) for k, var in self._tab_vars().items()}
+        out = []
+        for t in saved if isinstance(saved, list) else []:
+            if not isinstance(t, dict) or not str(t.get("name") or "").strip():
+                continue
+            inputs = t.get("inputs") if isinstance(t.get("inputs"), dict) else {}
+            good = {k: v for k, v in inputs.items() if k in kinds and isinstance(v, kinds[k])}
+            for k in self._TAB_ATTRS:
+                v = inputs.get(k)
+                if k == "entry_turn":
+                    good[k] = v is not False
+                elif k.startswith("_last"):
+                    good[k] = v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+                else:
+                    good[k] = v if isinstance(v, str) else ""
+            held = Held.load(t.get("held"))
+            if held is not None:
+                good["direction"] = held.direction
+            for k, allowed in (("direction", ("Long", "Short")), ("stop_mode", ("manual", "pct", "dollar")),
+                               ("slip_entry_mode", ("pct", "dollar")), ("slip_exit_mode", ("pct", "dollar"))):
+                if good.get(k) not in allowed:
+                    good[k] = allowed[0]
+            for k in ("entry", "stop", "risk", "shares", "cost"):
+                good.setdefault(k, "")
+            out.append({"name": str(t["name"])[:24], "held": held, "inputs": good})
+        return out
+
     def _seed_default_monitor_lock(self):
         """First-launch: lock Smart Click to the monitor the calc is on so
         OCR works out of the box. User can change it in Settings later."""
@@ -2160,31 +2749,35 @@ class TradeSolverApp:
 
     def _build_config_dict(self):
         """Snapshot all persistent state into a dict (main thread only)."""
-        # Sync any in-flight offset/slippage value into its mode-specific slot
-        # so the most recently typed value is always what gets persisted.
-        self._stash_current_stop_offset()
-        self._stash_current_slip_value("entry")
-        self._stash_current_slip_value("exit")
+        # The calculator's own fields, also while a trade's tab is showing.
+        self._store_tab()
+        m = self.tabs[0]["inputs"]
         return {
             "geometry": self.root.geometry(),
             "font_size": self.font_size,
-            "risk_value": self.vars["Risk $"].get(),
+            "risk_value": m["risk"],
             "smart_click": self.smart_click_enabled.get(),
             "lfa_enabled": self.lfa_enabled.get(),
-            "direction": self.direction_var.get(),
-            "freeze_entry": self.freeze_entry.get(),
-            "freeze_stop": self.freeze_stop.get(),
-            "stop_mode": self.stop_mode_var.get(),
-            "stop_offset_pct": self._stop_offset_pct,
-            "stop_offset_dollar": self._stop_offset_dollar,
-            "slip_entry_enabled": self.slip_entry_enabled.get(),
-            "slip_exit_enabled": self.slip_exit_enabled.get(),
-            "slip_entry_mode": self.slip_entry_mode.get(),
-            "slip_exit_mode": self.slip_exit_mode.get(),
-            "slip_entry_pct": self._slip_entry_pct,
-            "slip_entry_dollar": self._slip_entry_dollar,
-            "slip_exit_pct": self._slip_exit_pct,
-            "slip_exit_dollar": self._slip_exit_dollar,
+            "direction": m["direction"],
+            "freeze_entry": m["freeze_entry"],
+            "freeze_stop": m["freeze_stop"],
+            "stop_mode": m["stop_mode"],
+            "stop_offset_pct": m["_stop_offset_pct"],
+            "stop_offset_dollar": m["_stop_offset_dollar"],
+            "slip_entry_enabled": m["slip_entry_enabled"],
+            "slip_exit_enabled": m["slip_exit_enabled"],
+            "slip_entry_mode": m["slip_entry_mode"],
+            "slip_exit_mode": m["slip_exit_mode"],
+            "slip_entry_pct": m["_slip_entry_pct"],
+            "slip_entry_dollar": m["_slip_entry_dollar"],
+            "slip_exit_pct": m["_slip_exit_pct"],
+            "slip_exit_dollar": m["_slip_exit_dollar"],
+            "fee_enabled": m["fee_enabled"],
+            "fee_per_100": m["fee_per_100"],
+            "fee_round_up": m["fee_round_up"],
+            "trades": [{"name": t["name"], "held": t["held"].as_dict() if t["held"] else None, "inputs": t["inputs"]}
+                       for t in self.tabs[1:]],
+            "active_trade": self.active_tab,
             "settings": self.settings,
         }
 

@@ -14,6 +14,8 @@ A lightweight Windows desktop calculator for active traders. Given an entry pric
 - **Live re-solve** — After the initial calculation, changing Stop, Shares, or Cost automatically re-derives the other fields using Entry and Risk $ as fixed anchors.
 - **Stop offset modes** — Stop can be entered manually, as a **percentage** of entry, or as a fixed **dollar amount per share** below/above entry. Mode picker is inline on the Stop row. Each mode keeps its own persistent value, so flipping between % and $ recalls the last value used in that mode. Long/Short polarity is honored automatically.
 - **Slippage adjustment** — Separate **Entry** and **Exit** slippage, each toggleable independently and configurable as % or $. When enabled, slippage reduces position size to keep the worst-case loss within your Risk $ budget, and the table's PnL column shows post-slippage values (header reads `P/L ($) (net)`). Each side keeps its own persistent value per mode.
+- **Short fee** — A locate or borrow fee in dollars **per 100 shares**, counted on short trades only. Choose whether a started 100 counts in full (**Round up to 100s**) or the fee is exact. It reduces the position size so the loss at the stop, fee included, stays within Risk $, and it shows in every P/L.
+- **Pyramiding** — **Pyramid** records the shares on screen as taken, at that price, slippage and fee, and puts the trade on its own named tab. Later entries on that tab are sized for the whole trade: shares held plus new ones. See [Pyramid workflow](#pyramid-workflow).
 - **Configurable profit targets** — Define up to 10 R-multiple targets, each with a custom color. Default: 1R, 2R, 3R (green).
 
 ### Smart Click (OCR automation)
@@ -93,6 +95,24 @@ No Python installation or additional dependencies required. Tesseract is bundled
 3. The output table's PnL column header reads `P/L ($) (net)` while slippage is on, and PnL values reflect post-slippage reality (the ENTRY row will show a small loss equal to combined slippage; STOP and Targets shift accordingly).
 4. Toggle the side off and Shares + PnL revert to the ideal-fill case.
 5. Each (side × mode) keeps its own persistent value.
+
+### Short fee workflow
+
+1. Tick **Short fee** and type the dollars per 100 shares. The fee applies only while **Short** is selected.
+2. With **Round up to 100s** on, 250 shares pay for 300. With it off they pay for 250.
+3. Shares, Risk $, or Stop (whichever is being solved) now include the fee, and the table's header reads `(net)`.
+
+### Pyramid workflow
+
+1. Size the first entry as usual and press **Pyramid** once you have the shares. Type a name and press Enter. The trade moves to a tab of its own, and the calculator is free for the next idea.
+2. The tab shows what is held: shares, average price, cost, fees, and each entry. The stop stays in its field and now protects everything.
+3. For an add, fill in the new **Entry** and move the **Stop** if you want to, by hand or with Smart Click. **Risk $ total** is the most the *whole trade* may lose at that stop, and Shares is how many more you can take. The line under the position splits the result at the stop into held and new.
+4. Press **Pyramid** again to add them. **Undo last** takes the newest entry out again.
+5. **Clear position** (press twice) forgets the shares but keeps the tab for the next trade in that name. **×** closes the tab; while shares are held it asks for a second press.
+
+**Use open profit:** with the stop above your average on a long (or below it on a short), the held shares are already in profit there. On, that profit counts as room for more shares, so the whole trade still loses at most Risk $. Off, the new shares alone are held to Risk $.
+
+Every tab keeps its own fields, direction, slippage, fee and stop mode. Tabs and positions are saved at once and are there after a restart. A dot marks a tab that holds shares.
 
 ### Smart Click workflow
 
