@@ -1284,8 +1284,9 @@ def test_pyramid_names_and_keeps_a_trade():
         app._name_given()
         t = app.tabs[1]
         assert app.active_tab == 1 and t["name"] == "GOVX squeeze" and t["held"].shares == 100
-        assert [app.vars[k].get() for k in ("Entry", "Stop", "Risk $", "Shares")] == ["", "9", "100", ""]
-        assert app.tabs[0]["inputs"]["entry"] == "" and _rows(app)["STOP"] == "-$100"
+        assert [app.vars[k].get() for k in ("Entry", "Stop", "Risk $", "Shares")] == ["", "", "100", ""], "a new add starts empty"
+        assert app.tabs[0]["inputs"]["entry"] == "" and _rows(app)["LAST STOP"] == "-$100" and "Target 1R" in _rows(app)
+        assert "last stop, 9.00: -$100" in app.held_risk.cget("text")
         assert str(app._direction_radios[0].state()).count("disabled"), "the side is settled while shares are held"
 
         # Add at 12 with the stop at 11: the 100 held are +100 there, so 200 may be lost on the new ones.
@@ -1300,10 +1301,20 @@ def test_pyramid_names_and_keeps_a_trade():
         app.calculate()
         app.pyramid()
         assert len(app.tabs) == 2 and app._held().shares == 300 and abs(app._held().average - 34 / 3) < 1e-9
+        assert app.vars["Stop"].get() == "" and app._held().stop == 11 and _rows(app)["LAST STOP"] == "-$100"
         app.pyramid()
         assert app._held().shares == 300, "a second press has nothing to take"
         app.undo_last()
         assert app._held().shares == 100 and app.vars["Entry"].get() == "12" and app.vars["Shares"].get() == "200"
+        assert app.vars["Stop"].get() == "11" and app._held().stop == 9, "the stop comes back with the entry"
+
+        # A frozen stop stays where it is
+        app.freeze_stop.set(True)
+        app.pyramid()
+        assert app._held().shares == 300 and app.vars["Stop"].get() == "11" and _rows(app)["STOP"] == "-$100"
+        app.undo_last()
+        app.freeze_stop.set(False)
+        assert app._held().shares == 100 and app.vars["Stop"].get() == "11"
 
         # A wider stop than the held shares allow
         _fill(app, 12, 8, 100)
@@ -1462,6 +1473,7 @@ def test_trades_survive_a_restart():
     _fill(app, 8, 9, 100)
     app.calculate()
     held, shares = app._held().as_dict(), app.vars["Shares"].get()
+    assert held["lots"][0]["stop"] == 11
     app.select_tab(0)
     app.direction_var.set("Long")
     _take(app, "EMPTY", 3, 2, 10)

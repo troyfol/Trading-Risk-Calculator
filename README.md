@@ -107,9 +107,9 @@ No Python installation or additional dependencies required. Tesseract is bundled
 ![A trade's tab, with a position held and an add being sized](pyramid_sample.png)
 
 1. Size the first entry as usual and press **Pyramid** once you have the shares. Type a name and press Enter. The trade moves to a tab of its own, and the calculator is free for the next idea.
-2. The tab shows what is held: shares, average price, cost, fees, and each entry. The stop stays in its field and now protects everything.
-3. For an add, fill in the new **Entry** and move the **Stop** if you want to, by hand or with Smart Click. **Risk $ total** is the most the *whole trade* may lose at that stop, and Shares is how many more you can take. The line under the position splits the result at the stop into held and new.
-4. Press **Pyramid** again to add them. **Undo last** takes the newest entry out again.
+2. The tab shows what is held: shares, average price, cost, fees, and each entry. **Entry** and **Stop** start empty, because a larger position at the same risk needs a new stop. Until you fill one in, the table and the line under the position go on from the last stop. (With **Freeze** on, the stop stays.)
+3. For an add, fill in the new **Entry** and **Stop**, by hand or with Smart Click. **Risk $ total** is the most the *whole trade* may lose at that stop, and Shares is how many more you can take. The line under the position splits the result at the stop into held and new.
+4. Press **Pyramid** again to add them. **Undo last** takes the newest entry out again and puts its price and stop back.
 5. **Clear position** (press twice) forgets the shares but keeps the tab for the next trade in that name. **×** closes the tab; while shares are held it asks for a second press.
 
 **Use open profit:** with the stop above your average on a long (or below it on a short), the held shares are already in profit there. On, that profit counts as room for more shares, so the whole trade still loses at most Risk $. Off, the new shares alone are held to Risk $.
@@ -175,7 +175,7 @@ price_calc/
   _smoketest.py           # Headless test harness (24 tests)
   venv/                   # Build virtual environment (Python 3.10)
   dist/
-    price_calc_v20.exe    # Latest standalone executable (older versions retained for rollback)
+    price_calc_v21.exe    # Latest standalone executable (older versions retained for rollback)
 ```
 
 ## Building the .exe

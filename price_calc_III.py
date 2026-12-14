@@ -298,6 +298,11 @@ class Held:
     def break_even(self):
         return self.average + self.sign * self.fees / self.shares
 
+    @property
+    def stop(self):
+        """The stop the newest entry was taken with, or None."""
+        return next((x["stop"] for x in reversed(self.lots) if x.get("stop")), None)
+
     def pnl(self, price, exit_slip=0.0):
         """Profit of everything held if it is closed at ``price``."""
         return (self.sign * (price - self.average) - exit_slip) * self.shares - self.fees
@@ -314,6 +319,10 @@ class Held:
             ok = d["direction"] in ("Long", "Short") and lots and all(
                 x["shares"] > 0 and x["price"] > 0 and all(map(math.isfinite, (x["price"], x["slip"], x["fee"])))
                 for x in lots)
+            for lot, x in zip(lots, d["lots"]):     # v21 on
+                stop = float(x.get("stop") or 0)
+                if stop > 0 and math.isfinite(stop):
+                    lot["stop"] = stop
             return cls(d["direction"], lots) if ok else None
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             return None
@@ -2340,6 +2349,8 @@ class TradeSolverApp:
         shares = int(shares)
         lot = {"shares": shares, "price": entry, "slip": self._slippage_per_share("entry", entry),
                "fee": self._fee(shares), "at": datetime.now().isoformat(timespec="seconds")}
+        if self._num("Stop"):
+            lot["stop"] = self._num("Stop")
         if self.active_tab:
             self._take(lot)
             return
@@ -2367,7 +2378,7 @@ class TradeSolverApp:
         taken, base, n = {t["name"] for t in self.tabs}, name, 2
         while name in taken:
             name, n = f"{base} {n}", n + 1
-        # The trade goes on with the calculator's settings and stop. The
+        # The trade goes on with the calculator's settings. The
         # calculator is cleared, unless it already holds the next idea.
         self._store_tab()
         if all(self.tabs[0]["inputs"][k] == inputs[k] for k in ("entry", "stop", "shares")):
@@ -2383,8 +2394,9 @@ class TradeSolverApp:
             tab["held"] = Held(self.direction_var.get(), [lot])
         else:
             tab["held"].lots.append(lot)
-        # Ready for the next add: the stop stays, it protects what is held.
-        for k in ("Entry", "Shares", "Cost"):
+        # Ready for the next add, with nothing left over: a larger position at
+        # the same risk needs a new stop. The table goes on from the last one.
+        for k in ("Entry", "Shares", "Cost") if self.freeze_stop.get() else ("Entry", "Stop", "Shares", "Cost"):
             self.vars[k].set("")
         self._forget_last()
         self.entry_turn = True
@@ -2398,7 +2410,7 @@ class TradeSolverApp:
 
     def undo_last(self):
         """For a press too many: takes the newest entry out again and puts its
-        price back into the fields."""
+        price and stop back into the fields."""
         tab = self.tabs[self.active_tab]
         if tab["held"] is None or self._reading_price():
             return
@@ -2408,6 +2420,8 @@ class TradeSolverApp:
         self.vars["Shares"].set("")
         self.vars["Cost"].set("")
         self.vars["Entry"].set(plain_price(lot["price"]))
+        if lot.get("stop") and not self.freeze_stop.get():
+            self.vars["Stop"].set(plain_price(lot["stop"]))
         self._forget_last()
         self._refresh_tab_ui()
         self.calculate()
@@ -2538,8 +2552,11 @@ class TradeSolverApp:
             self._show_held_table()
 
     def _show_held_table(self):
-        """The position by itself: at its stop, at its average, at targets."""
+        """The position by itself: at its stop, at its average, at targets.
+        Until a new stop is filled in, the one of the newest entry counts."""
         held, stop = self._held(), self._num("Stop")
+        last = not stop and bool(held.stop)
+        stop = stop or held.stop
         for i in self.tree.get_children():
             self.tree.delete(i)
         self.tree.heading("PnL", text="Total P/L ($)")
@@ -2547,9 +2564,9 @@ class TradeSolverApp:
         avg = held.average
         rows = [("AVERAGE", avg, "entry")]
         if stop:
-            rows.insert(0, ("STOP", stop, "stop"))
+            rows.insert(0, ("LAST STOP" if last else "STOP", stop, "stop"))
             at_stop = held.pnl(stop, self._slippage_per_share("exit", stop))
-            self.held_risk.config(text=f"At {stop:.2f}: {money(at_stop)}")
+            self.held_risk.config(text=f"At {'the last stop, ' if last else ''}{stop:.2f}: {money(at_stop)}")
             distance = held.sign * (avg - stop)
             if distance > 0:        # a stop beyond the average has no R to count in
                 rows += [(f"Target {t['r_multiple']:g}R", avg + held.sign * distance * t["r_multiple"], f"target_{n}")
